@@ -214,7 +214,9 @@ func (e *env) startDaemon(root string) (*daemon, time.Duration, error) {
 	}
 	defer logf.Close()
 
-	cmd := exec.Command(e.buildkitd, "--debug", "--config", cfgPath) //nolint:gosec // benchmark runs the binary it is pointed at
+	// The daemon outlives this call and is stopped with SIGTERM, so it is not
+	// tied to a cancellable context.
+	cmd := exec.CommandContext(context.Background(), e.buildkitd, "--debug", "--config", cfgPath) //nolint:gosec // benchmark runs the binary it is pointed at
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	start := time.Now()
