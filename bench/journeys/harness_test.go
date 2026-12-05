@@ -26,6 +26,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	contentlocal "github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/moby/buildkit/client"
+	"github.com/pkg/errors"
 	"github.com/tonistiigi/fsutil"
 )
 
@@ -55,7 +56,7 @@ type env struct {
 
 var (
 	sharedEnv     *env
-	sharedEnvErr  error
+	errSharedEnv  error
 	sharedEnvOnce sync.Once
 )
 
@@ -75,9 +76,9 @@ func getEnv(tb testing.TB) *env {
 	if os.Geteuid() != 0 {
 		tb.Skip("journey benchmarks start a rootful buildkitd; run the test binary as root")
 	}
-	sharedEnvOnce.Do(func() { sharedEnv, sharedEnvErr = newEnv() })
-	if sharedEnvErr != nil {
-		tb.Fatalf("benchmark setup: %v", sharedEnvErr)
+	sharedEnvOnce.Do(func() { sharedEnv, errSharedEnv = newEnv() })
+	if errSharedEnv != nil {
+		tb.Fatalf("benchmark setup: %v", errSharedEnv)
 	}
 	return sharedEnv
 }
@@ -89,7 +90,7 @@ func newEnv() (*env, error) {
 	}
 	bin, err := exec.LookPath(bin)
 	if err != nil {
-		return nil, fmt.Errorf("buildkitd binary not found, set %s: %w", envBuildkitd, err)
+		return nil, errors.Wrapf(err, "buildkitd binary not found, set %s", envBuildkitd)
 	}
 	// The directory must be on a filesystem overlayfs can use as an upper
 	// layer, so prefer /var/tmp over a possibly tmpfs-backed /tmp.
@@ -115,7 +116,7 @@ func newEnv() (*env, error) {
 // so that a cold build has layers of realistic size to extract.
 func (e *env) prepareBase() error {
 	ctxDir := filepath.Join(e.dir, "base-context")
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewSource(1)) //nolint:gosec // deterministic test data
 	var df strings.Builder
 	df.WriteString("FROM " + baseImage() + "\n")
 	for l := range 4 {
@@ -144,7 +145,7 @@ func (e *env) prepareBase() error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("building base image: %w", err)
+		return errors.Wrap(err, "building base image")
 	}
 
 	raw, err := os.ReadFile(filepath.Join(layout, "index.json"))
@@ -160,7 +161,7 @@ func (e *env) prepareBase() error {
 		return err
 	}
 	if len(idx.Manifests) != 1 {
-		return fmt.Errorf("expected one manifest in base layout, found %d", len(idx.Manifests))
+		return errors.Errorf("expected one manifest in base layout, found %d", len(idx.Manifests))
 	}
 	e.baseDigest = idx.Manifests[0].Digest
 	e.baseStore, err = contentlocal.NewStore(layout)
@@ -213,7 +214,7 @@ func (e *env) startDaemon(root string) (*daemon, time.Duration, error) {
 	}
 	defer logf.Close()
 
-	cmd := exec.Command(e.buildkitd, "--debug", "--config", cfgPath)
+	cmd := exec.Command(e.buildkitd, "--debug", "--config", cfgPath) //nolint:gosec // benchmark runs the binary it is pointed at
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	start := time.Now()
@@ -223,21 +224,21 @@ func (e *env) startDaemon(root string) (*daemon, time.Duration, error) {
 	d := &daemon{env: e, root: root, cmd: cmd, done: make(chan error, 1)}
 	go func() { d.done <- cmd.Wait() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, errors.WithStack(context.DeadlineExceeded))
 	defer cancel()
 	for {
 		select {
 		case err := <-d.done:
-			return nil, 0, fmt.Errorf("buildkitd exited during startup (see %s.log): %v", root, err)
+			return nil, 0, errors.Errorf("buildkitd exited during startup (see %s.log): %v", root, err)
 		case <-ctx.Done():
 			cmd.Process.Kill()
-			return nil, 0, fmt.Errorf("buildkitd not ready after 2m (see %s.log)", root)
+			return nil, 0, errors.Errorf("buildkitd not ready after 2m (see %s.log)", root)
 		default:
 		}
 		// Dial the socket directly before creating the gRPC client: a gRPC
 		// client that fails its first connection backs off for a second,
 		// which would be measured as daemon startup.
-		if conn, err := net.DialTimeout("unix", root+".sock", time.Second); err == nil {
+		if conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", root+".sock"); err == nil {
 			conn.Close()
 			c, err := client.New(ctx, sock)
 			if err != nil {
@@ -270,7 +271,7 @@ func (d *daemon) stop() (time.Duration, error) {
 	case <-time.After(2 * time.Minute):
 		d.cmd.Process.Kill()
 		<-d.done
-		return 0, fmt.Errorf("buildkitd did not exit within 2m of SIGTERM")
+		return 0, errors.New("buildkitd did not exit within 2m of SIGTERM")
 	}
 }
 

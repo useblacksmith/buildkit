@@ -45,7 +45,7 @@ func serviceContext(b *testing.B, e *env) string {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(dir) })
-	rng := rand.New(rand.NewSource(2))
+	rng := rand.New(rand.NewSource(2)) //nolint:gosec // deterministic test data
 	if err := writeTree(filepath.Join(dir, "deps"), rng, 20, 4<<10); err != nil {
 		b.Fatal(err)
 	}
@@ -107,8 +107,7 @@ func timed(b *testing.B, d *daemon, req func(i int) buildReq, mutate func(i int)
 	report(b, results)
 }
 
-func noneExecuted(buildResult) int      { return 0 }
-func sameAsFirst(first buildResult) int { return first.executed }
+func noneExecuted(buildResult) int { return 0 }
 
 // uniq returns a value no earlier build in this process has used, so that a
 // build argument set to it always invalidates the steps that read it.
@@ -188,7 +187,7 @@ func BenchmarkLargeContext(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(ctxDir) })
-	if err := writeTree(ctxDir, rand.New(rand.NewSource(3)), files, 8<<10); err != nil {
+	if err := writeTree(ctxDir, rand.New(rand.NewSource(3)), files, 8<<10); err != nil { //nolint:gosec // deterministic test data
 		b.Fatal(err)
 	}
 	req := buildReq{
@@ -306,7 +305,7 @@ func BenchmarkExportImage(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { os.RemoveAll(ctxDir) })
-	if err := os.WriteFile(filepath.Join(ctxDir, "blob"), textBytes(rand.New(rand.NewSource(4)), size), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ctxDir, "blob"), textBytes(rand.New(rand.NewSource(4)), size), 0o644); err != nil { //nolint:gosec // deterministic test data
 		b.Fatal(err)
 	}
 	const df = "FROM benchbase\nARG BUST\nRUN --mount=type=bind,target=/in cp /in/blob /blob && echo $BUST >> /blob\n"
