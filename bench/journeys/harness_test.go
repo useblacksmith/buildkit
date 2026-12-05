@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -112,13 +114,14 @@ func newEnv() (*env, error) {
 func (e *env) prepareBase() error {
 	ctxDir := filepath.Join(e.dir, "base-context")
 	rng := rand.New(rand.NewSource(1))
-	df := "FROM " + baseImage() + "\n"
+	var df strings.Builder
+	df.WriteString("FROM " + baseImage() + "\n")
 	for l := range 4 {
 		sub := fmt.Sprintf("layer%d", l)
 		if err := writeTree(filepath.Join(ctxDir, sub), rng, 1500, 16<<10); err != nil {
 			return err
 		}
-		df += fmt.Sprintf("COPY %s /opt/base/%s\n", sub, sub)
+		fmt.Fprintf(&df, "COPY %s /opt/base/%s\n", sub, sub)
 	}
 
 	d, _, err := e.startDaemon(filepath.Join(e.dir, "base-root"))
@@ -129,7 +132,7 @@ func (e *env) prepareBase() error {
 
 	layout := filepath.Join(e.dir, "base-layout")
 	_, err = d.build(context.Background(), buildReq{
-		dockerfile: df,
+		dockerfile: df.String(),
 		contextDir: ctxDir,
 		rawBase:    true,
 		export: &client.ExportEntry{
@@ -470,8 +473,8 @@ func report(b *testing.B, results []buildResult) {
 }
 
 func median(d []time.Duration) time.Duration {
-	s := append([]time.Duration(nil), d...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	s := slices.Clone(d)
+	slices.Sort(s)
 	return s[len(s)/2]
 }
 
