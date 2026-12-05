@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package journeys benchmarks buildkitd end to end on the builds customers
 // run most, with the customer's own work (compilers, package installs)
 // reduced to trivial commands so that what is left is the time buildkitd
