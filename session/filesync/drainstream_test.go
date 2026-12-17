@@ -227,7 +227,9 @@ func TestSendFSRejectsExcessRequests(t *testing.T) {
 	defer cancel()
 
 	err := sendFS(&floodPeer{ctx: ctx}, manyFilesFS(t, 10), nil)
-	require.ErrorContains(t, err, "file requests")
+	// Either the request count or a repeated file ID is rejected.
+	require.Error(t, err)
+	require.NoError(t, ctx.Err())
 }
 
 // badReadFS fails every file read, late enough that the sender has taken
@@ -263,4 +265,97 @@ func TestSendFSReturnsFileReadError(t *testing.T) {
 	err := sendFS(peer, &badReadFS{FS: manyFilesFS(t, stallFiles)}, nil)
 	require.ErrorContains(t, err, "bad sector")
 	require.Less(t, time.Since(start), 10*time.Second)
+}
+
+// errPeer requests every file, then reports an error and shortly after
+// closes the stream.
+type errPeer struct {
+	ctx context.Context
+
+	mu      sync.Mutex
+	nextID  uint32
+	pending []*fstypes.Packet
+	notify  chan struct{}
+	closed  chan struct{}
+}
+
+func (p *errPeer) Context() context.Context { return p.ctx }
+
+func (p *errPeer) SendMsg(m any) error {
+	pkt := m.(*fstypes.Packet)
+	select {
+	case <-p.closed:
+		return io.ErrClosedPipe
+	default:
+	}
+	if pkt.Type != fstypes.PACKET_STAT || pkt.Stat == nil {
+		return nil
+	}
+	p.mu.Lock()
+	p.pending = append(p.pending, &fstypes.Packet{Type: fstypes.PACKET_REQ, ID: p.nextID})
+	p.nextID++
+	if p.nextID == stallFiles {
+		p.pending = append(p.pending, &fstypes.Packet{Type: fstypes.PACKET_ERR, Data: []byte("disk full")})
+	}
+	p.mu.Unlock()
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (p *errPeer) RecvMsg(m any) error {
+	for {
+		p.mu.Lock()
+		if len(p.pending) > 0 {
+			pkt := p.pending[0]
+			p.pending = p.pending[1:]
+			p.mu.Unlock()
+			dst := m.(*fstypes.Packet)
+			dst.Type, dst.ID, dst.Data = pkt.Type, pkt.ID, pkt.Data
+			if pkt.Type == fstypes.PACKET_ERR {
+				time.AfterFunc(500*time.Millisecond, func() { close(p.closed) })
+			}
+			return nil
+		}
+		p.mu.Unlock()
+		select {
+		case <-p.notify:
+		case <-p.ctx.Done():
+			return p.ctx.Err()
+		}
+	}
+}
+
+// stuckFS blocks file opens until the peer closed the stream.
+type stuckFS struct {
+	fsutil.FS
+	peer *errPeer
+}
+
+func (fs *stuckFS) Open(string) (io.ReadCloser, error) {
+	select {
+	case <-fs.peer.closed:
+	case <-fs.peer.ctx.Done():
+	}
+	return nil, io.ErrClosedPipe
+}
+
+func TestSendFSReturnsReceiverError(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, errors.New("test timed out"))
+	defer cancel()
+
+	peer := &errPeer{ctx: ctx, notify: make(chan struct{}, 1), closed: make(chan struct{})}
+	fs := &stuckFS{FS: manyFilesFS(t, stallFiles), peer: peer}
+	done := make(chan error, 1)
+	go func() {
+		done <- sendFS(peer, fs, nil)
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "disk full")
+	case <-time.After(10 * time.Second):
+		t.Fatal("sendFS did not return the receiver error")
+	}
 }

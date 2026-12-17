@@ -103,16 +103,25 @@ func (s *drainStream) fail(err error) {
 }
 
 func (s *drainStream) drain() {
+	done := false // the peer sent its last meaningful packet
 	for {
 		p := new(fstypes.Packet)
 		err := s.Stream.RecvMsg(p)
-		last := false
 		if err == nil {
+			// Keep reading after the last packet so that late requests from
+			// the peer cannot stall the stream; nothing more is buffered.
+			if done {
+				continue
+			}
 			switch p.Type {
 			case fstypes.PACKET_REQ:
-			case fstypes.PACKET_ERR, fstypes.PACKET_FIN:
-				// fsutil.Send stops reading after either of these.
-				last = true
+			case fstypes.PACKET_ERR:
+				// Not queued behind file requests that may never be released.
+				done = true
+				s.fail(errors.Errorf("error from receiver: %s", p.Data))
+				continue
+			case fstypes.PACKET_FIN:
+				done = true
 			default:
 				// Ignored by fsutil.Send; do not buffer.
 				continue
@@ -135,7 +144,7 @@ func (s *drainStream) drain() {
 		}
 		s.mu.Unlock()
 		s.wake()
-		if err != nil || last {
+		if err != nil {
 			return
 		}
 	}
