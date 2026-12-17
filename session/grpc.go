@@ -21,6 +21,14 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
+// sessionRecvWindow is the HTTP/2 receive window of the session connection
+// and of each of its streams. The receiver of a local export requests every
+// file as soon as its metadata arrives. With the default 64 KiB window those
+// requests stop fitting once the sender's request queue is full, and the
+// transfer deadlocks (moby/buildkit#2950). A fixed window also turns off
+// gRPC's dynamic window sizing for the session.
+const sessionRecvWindow = 16 << 20
+
 func serve(ctx context.Context, grpcServer *grpc.Server, conn net.Conn) {
 	go func() {
 		<-ctx.Done()
@@ -46,6 +54,8 @@ func grpcClientConn(ctx context.Context, conn net.Conn) (context.Context, *grpc.
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(defaults.DefaultMaxSendMsgSize)),
 		grpc.WithUnaryInterceptor(grpcerrors.UnaryClientInterceptor),
 		grpc.WithStreamInterceptor(grpcerrors.StreamClientInterceptor),
+		grpc.WithInitialWindowSize(sessionRecvWindow),
+		grpc.WithInitialConnWindowSize(sessionRecvWindow),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.SpanContext().IsValid() {
