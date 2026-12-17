@@ -202,3 +202,30 @@ func TestSendFSReturnsAfterCancel(t *testing.T) {
 		t.Fatal("sendFS did not return after cancellation")
 	}
 }
+
+// floodPeer sends file requests without end and ignores what it receives.
+type floodPeer struct {
+	ctx context.Context
+}
+
+func (p *floodPeer) Context() context.Context { return p.ctx }
+
+func (p *floodPeer) SendMsg(any) error { return p.ctx.Err() }
+
+func (p *floodPeer) RecvMsg(m any) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	pkt := m.(*fstypes.Packet)
+	pkt.Type = fstypes.PACKET_REQ
+	pkt.Data = make([]byte, 1024)
+	return nil
+}
+
+func TestSendFSRejectsExcessRequests(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, errors.New("test timed out"))
+	defer cancel()
+
+	err := sendFS(&floodPeer{ctx: ctx}, manyFilesFS(t, 10), nil)
+	require.ErrorContains(t, err, "file requests")
+}

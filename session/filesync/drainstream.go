@@ -30,8 +30,8 @@ func sendFS(stream Stream, fs fsutil.FS, progress progressCb) error {
 }
 
 // drainStream reads packets from the wrapped stream as soon as they arrive
-// and buffers them without bound: at most one small request per file. It
-// releases file requests to the caller only while fewer than
+// and buffers them: at most one small request per file the walker has
+// announced, more than that is a protocol error. It releases file requests to the caller only while fewer than
 // maxPendingFileRequests are in progress.
 type drainStream struct {
 	Stream
@@ -39,6 +39,8 @@ type drainStream struct {
 	mu      sync.Mutex
 	packets []*fstypes.Packet
 	pending int // file requests released and not yet answered
+	stats   int // files announced to the peer
+	reqs    int // file requests received from the peer
 	err     error
 	notify  chan struct{}
 }
@@ -64,6 +66,15 @@ func (s *drainStream) drain() {
 		p := new(fstypes.Packet)
 		err := s.Stream.RecvMsg(p)
 		s.mu.Lock()
+		if err == nil && p.Type == fstypes.PACKET_REQ {
+			// Bound the buffer: a peer can request each announced file once,
+			// and a request carries no payload.
+			p.Data = nil
+			s.reqs++
+			if s.reqs > s.stats {
+				err = errors.Errorf("received %d file requests for %d files", s.reqs, s.stats)
+			}
+		}
 		if err != nil {
 			s.err = err
 		} else {
@@ -112,10 +123,17 @@ func (s *drainStream) RecvMsg(m any) error {
 }
 
 func (s *drainStream) SendMsg(m any) error {
+	p, ok := m.(*fstypes.Packet)
+	if ok && p.Type == fstypes.PACKET_STAT && p.Stat != nil {
+		// Counted before sending, so a request for this file cannot arrive first.
+		s.mu.Lock()
+		s.stats++
+		s.mu.Unlock()
+	}
 	err := s.Stream.SendMsg(m)
 	// fsutil.Send answers each file request with data packets followed by one
 	// empty data packet.
-	if p, ok := m.(*fstypes.Packet); ok && p.Type == fstypes.PACKET_DATA && len(p.Data) == 0 {
+	if ok && p.Type == fstypes.PACKET_DATA && len(p.Data) == 0 {
 		s.mu.Lock()
 		s.pending--
 		s.mu.Unlock()
