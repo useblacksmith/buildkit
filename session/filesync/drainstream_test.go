@@ -149,7 +149,7 @@ func (fs *lateDataFS) Open(p string) (io.ReadCloser, error) {
 const stallFiles = 2000
 
 func TestSendFSDrainsRequests(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, errors.New("test timed out"))
 	defer cancel()
 
 	peer := newStallPeer(ctx, stallFiles-10)
@@ -160,13 +160,14 @@ func TestSendFSDrainsRequests(t *testing.T) {
 
 // TestSendStallsWithoutDrain documents the stall that sendFS works around.
 func TestSendStallsWithoutDrain(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second, errors.New("test timed out"))
 	defer cancel()
 
 	peer := newStallPeer(ctx, stallFiles-10)
+	fs := &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}
 	done := make(chan error, 1)
 	go func() {
-		done <- fsutil.Send(ctx, peer, &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}, nil)
+		done <- fsutil.Send(ctx, peer, fs, nil)
 	}()
 	select {
 	case err := <-done:
@@ -189,9 +190,10 @@ func TestSendFSReturnsAfterCancel(t *testing.T) {
 	cause := errors.New("client went away")
 	time.AfterFunc(500*time.Millisecond, func() { cancel(cause) })
 
+	fs := &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}
 	done := make(chan error, 1)
 	go func() {
-		done <- sendFS(peer, &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}, nil)
+		done <- sendFS(peer, fs, nil)
 	}()
 	select {
 	case err := <-done:
