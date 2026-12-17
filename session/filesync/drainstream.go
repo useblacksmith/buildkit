@@ -2,6 +2,7 @@ package filesync
 
 import (
 	"context"
+	"io"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -26,22 +27,53 @@ const maxPendingFileRequests = 64
 // forever. The blocked queue send also ignores cancellation, so Send does not
 // return once the peer is gone.
 func sendFS(stream Stream, fs fsutil.FS, progress progressCb) error {
-	return errors.WithStack(fsutil.Send(stream.Context(), newDrainStream(stream), fs, progress))
+	s := newDrainStream(stream)
+	return errors.WithStack(fsutil.Send(stream.Context(), s, &failFS{FS: fs, stream: s}, progress))
+}
+
+// failFS reports file read errors to the stream. fsutil.Send gives up on a
+// file without answering its request when reading fails, so the request
+// would stay pending forever.
+type failFS struct {
+	fsutil.FS
+	stream *drainStream
+}
+
+func (fs *failFS) Open(p string) (io.ReadCloser, error) {
+	f, err := fs.FS.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	return &failReader{ReadCloser: f, stream: fs.stream}, nil
+}
+
+type failReader struct {
+	io.ReadCloser
+	stream *drainStream
+}
+
+func (r *failReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.stream.fail(err)
+	}
+	return n, err
 }
 
 // drainStream reads packets from the wrapped stream as soon as they arrive
 // and buffers them: at most one small request per file the walker has
-// announced, more than that is a protocol error. It releases file requests to the caller only while fewer than
-// maxPendingFileRequests are in progress.
+// announced, more than that is a protocol error. It releases file requests
+// to the caller only while fewer than maxPendingFileRequests are in progress.
 type drainStream struct {
 	Stream
 
 	mu      sync.Mutex
 	packets []*fstypes.Packet
-	pending int // file requests released and not yet answered
-	stats   int // files announced to the peer
-	reqs    int // file requests received from the peer
-	err     error
+	pending int   // file requests released and not yet answered
+	stats   int   // files announced to the peer
+	reqs    int   // file requests received from the peer
+	err     error // receive error, returned once the buffer is empty
+	failed  error // send or file read error, returned immediately
 	notify  chan struct{}
 }
 
@@ -61,10 +93,31 @@ func (s *drainStream) wake() {
 	}
 }
 
+func (s *drainStream) fail(err error) {
+	s.mu.Lock()
+	if s.failed == nil {
+		s.failed = err
+	}
+	s.mu.Unlock()
+	s.wake()
+}
+
 func (s *drainStream) drain() {
 	for {
 		p := new(fstypes.Packet)
 		err := s.Stream.RecvMsg(p)
+		last := false
+		if err == nil {
+			switch p.Type {
+			case fstypes.PACKET_REQ:
+			case fstypes.PACKET_ERR, fstypes.PACKET_FIN:
+				// fsutil.Send stops reading after either of these.
+				last = true
+			default:
+				// Ignored by fsutil.Send; do not buffer.
+				continue
+			}
+		}
 		s.mu.Lock()
 		if err == nil && p.Type == fstypes.PACKET_REQ {
 			// Bound the buffer: a peer can request each announced file once,
@@ -82,7 +135,7 @@ func (s *drainStream) drain() {
 		}
 		s.mu.Unlock()
 		s.wake()
-		if err != nil {
+		if err != nil || last {
 			return
 		}
 	}
@@ -96,6 +149,10 @@ func (s *drainStream) RecvMsg(m any) error {
 	ctx := s.Context()
 	for {
 		s.mu.Lock()
+		if s.failed != nil {
+			s.mu.Unlock()
+			return s.failed
+		}
 		if len(s.packets) > 0 {
 			p := s.packets[0]
 			isReq := p.Type == fstypes.PACKET_REQ
@@ -131,6 +188,10 @@ func (s *drainStream) SendMsg(m any) error {
 		s.mu.Unlock()
 	}
 	err := s.Stream.SendMsg(m)
+	if err != nil {
+		s.fail(err)
+		return err
+	}
 	// fsutil.Send answers each file request with data packets followed by one
 	// empty data packet.
 	if ok && p.Type == fstypes.PACKET_DATA && len(p.Data) == 0 {
@@ -139,5 +200,5 @@ func (s *drainStream) SendMsg(m any) error {
 		s.mu.Unlock()
 		s.wake()
 	}
-	return err
+	return nil
 }

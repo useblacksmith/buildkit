@@ -229,3 +229,38 @@ func TestSendFSRejectsExcessRequests(t *testing.T) {
 	err := sendFS(&floodPeer{ctx: ctx}, manyFilesFS(t, 10), nil)
 	require.ErrorContains(t, err, "file requests")
 }
+
+// badReadFS fails every file read, late enough that the sender has taken
+// as many file requests as it is allowed to.
+type badReadFS struct {
+	fsutil.FS
+}
+
+func (fs *badReadFS) Open(p string) (io.ReadCloser, error) {
+	f, err := fs.FS.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	return &badReader{ReadCloser: f}, nil
+}
+
+type badReader struct {
+	io.ReadCloser
+}
+
+func (r *badReader) Read([]byte) (int, error) {
+	time.Sleep(300 * time.Millisecond)
+	return 0, errors.New("bad sector")
+}
+
+func TestSendFSReturnsFileReadError(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 30*time.Second, errors.New("test timed out"))
+	defer cancel()
+
+	// Never gated: the peer requests every file and waits for data.
+	peer := newStallPeer(ctx, stallFiles+1)
+	start := time.Now()
+	err := sendFS(peer, &badReadFS{FS: manyFilesFS(t, stallFiles)}, nil)
+	require.ErrorContains(t, err, "bad sector")
+	require.Less(t, time.Since(start), 10*time.Second)
+}
