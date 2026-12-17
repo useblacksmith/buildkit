@@ -229,7 +229,7 @@ func TestSendFSRejectsExcessRequests(t *testing.T) {
 	err := sendFS(&floodPeer{ctx: ctx}, manyFilesFS(t, 10), nil)
 	// Either the request count or a repeated file ID is rejected.
 	require.Error(t, err)
-	require.NoError(t, ctx.Err())
+	require.NoError(t, context.Cause(ctx))
 }
 
 // badReadFS fails every file read, late enough that the sender has taken
