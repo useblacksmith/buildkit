@@ -1,0 +1,202 @@
+package filesync
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tonistiigi/fsutil"
+	fstypes "github.com/tonistiigi/fsutil/types"
+)
+
+// stallPeer mimics a receiver whose transport cannot accept more packets
+// from the sender while its own file requests are unread: it requests every
+// regular file as soon as its stat arrives, and after gateAfter stats it
+// holds each sender packet until all requests issued so far were consumed.
+type stallPeer struct {
+	ctx       context.Context
+	gateAfter int
+	blockSend bool // after gateAfter stats, hold sender packets until cancellation
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	pending  []*fstypes.Packet // requests not yet read by the sender
+	stats    int
+	nextID   uint32
+	want     int
+	got      int
+	walkDone bool
+	walked   chan struct{} // closed when the sender finished its walk
+	finQueue bool
+	finRecv  bool
+}
+
+func newStallPeer(ctx context.Context, gateAfter int) *stallPeer {
+	p := &stallPeer{ctx: ctx, gateAfter: gateAfter, walked: make(chan struct{})}
+	p.cond = sync.NewCond(&p.mu)
+	context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		p.cond.Broadcast()
+		p.mu.Unlock()
+	})
+	return p
+}
+
+func (p *stallPeer) Context() context.Context { return p.ctx }
+
+func (p *stallPeer) SendMsg(m any) error {
+	pkt := m.(*fstypes.Packet)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.stats >= p.gateAfter && (p.blockSend || len(p.pending) > 0) && p.ctx.Err() == nil {
+		p.cond.Wait()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	switch pkt.Type {
+	case fstypes.PACKET_STAT:
+		if pkt.Stat == nil {
+			p.walkDone = true
+			close(p.walked)
+			p.maybeFin()
+			break
+		}
+		p.stats++
+		id := p.nextID
+		p.nextID++
+		if os.FileMode(pkt.Stat.Mode).IsRegular() {
+			p.want++
+			p.pending = append(p.pending, &fstypes.Packet{Type: fstypes.PACKET_REQ, ID: id})
+		}
+	case fstypes.PACKET_DATA:
+		if len(pkt.Data) == 0 {
+			p.got++
+			p.maybeFin()
+		}
+	case fstypes.PACKET_FIN:
+		p.finRecv = true
+	}
+	p.cond.Broadcast()
+	return nil
+}
+
+// maybeFin queues the final packet once the walk has ended and every
+// requested file was delivered. Called with p.mu held.
+func (p *stallPeer) maybeFin() {
+	if p.walkDone && !p.finQueue && p.got == p.want {
+		p.finQueue = true
+		p.pending = append(p.pending, &fstypes.Packet{Type: fstypes.PACKET_FIN})
+	}
+}
+
+func (p *stallPeer) RecvMsg(m any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.pending) == 0 && !p.finRecv && p.ctx.Err() == nil {
+		p.cond.Wait()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if len(p.pending) == 0 {
+		return io.EOF
+	}
+	src := p.pending[0]
+	p.pending = p.pending[1:]
+	dst := m.(*fstypes.Packet)
+	dst.Type, dst.ID = src.Type, src.ID
+	p.cond.Broadcast()
+	return nil
+}
+
+func manyFilesFS(t *testing.T, n int) fsutil.FS {
+	t.Helper()
+	dir := t.TempDir()
+	for i := range n {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "f"+strconv.Itoa(i)), []byte("x"), 0600))
+	}
+	fs, err := fsutil.NewFS(dir)
+	require.NoError(t, err)
+	return fs
+}
+
+// lateDataFS delays file reads until the walk has ended, like file data read
+// from a cold disk falling behind the metadata walk.
+type lateDataFS struct {
+	fsutil.FS
+	peer *stallPeer
+}
+
+func (fs *lateDataFS) Open(p string) (io.ReadCloser, error) {
+	select {
+	case <-fs.peer.walked:
+	case <-fs.peer.ctx.Done():
+		return nil, fs.peer.ctx.Err()
+	}
+	return fs.FS.Open(p)
+}
+
+// More files than the sender's request queue (128) plus its 4 workers, so
+// the sender stops reading requests while the walker is still gated.
+const stallFiles = 2000
+
+func TestSendFSDrainsRequests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	peer := newStallPeer(ctx, stallFiles-10)
+	require.NoError(t, sendFS(peer, &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}, nil))
+	require.Equal(t, stallFiles, peer.got)
+	require.True(t, peer.finRecv)
+}
+
+// TestSendStallsWithoutDrain documents the stall that sendFS works around.
+func TestSendStallsWithoutDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	peer := newStallPeer(ctx, stallFiles-10)
+	done := make(chan error, 1)
+	go func() {
+		done <- fsutil.Send(ctx, peer, &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}, nil)
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		// fsutil.Send stays blocked on its request queue after cancellation.
+	}
+	require.Less(t, peer.got, stallFiles)
+}
+
+func TestSendFSReturnsAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	// The peer stops accepting packets near the end of the walk, with far
+	// more file requests issued than the sender can queue.
+	peer := newStallPeer(ctx, stallFiles-10)
+	peer.blockSend = true
+
+	cause := errors.New("client went away")
+	time.AfterFunc(500*time.Millisecond, func() { cancel(cause) })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sendFS(peer, &lateDataFS{FS: manyFilesFS(t, stallFiles), peer: peer}, nil)
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("sendFS did not return after cancellation")
+	}
+}
