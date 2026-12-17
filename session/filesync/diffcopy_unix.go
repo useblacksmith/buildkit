@@ -3,9 +3,10 @@
 package filesync
 
 import (
+	"github.com/pkg/errors"
 	"github.com/tonistiigi/fsutil"
 )
 
 func sendDiffCopy(stream Stream, fs fsutil.FS, progress progressCb) error {
-	return sendFS(stream, fs, progress)
+	return errors.WithStack(fsutil.Send(stream.Context(), stream, fs, progress))
 }
