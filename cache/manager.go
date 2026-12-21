@@ -1140,8 +1140,8 @@ func (cm *cacheManager) Prune(ctx context.Context, ch chan client.UsageInfo, opt
 			return context.Cause(ctx)
 		default:
 		}
-		if budgeted && released >= sliceBytes {
-			cm.adaptPruneUnit(sliceBytes, sliceDone.Sub(sliceStart), timeBudget)
+		if budgeted {
+			cm.adaptPruneUnit(sliceBytes, released, sliceDone.Sub(sliceStart), timeBudget)
 		}
 	}
 }
@@ -1164,13 +1164,14 @@ func (cm *cacheManager) pruneUnit() int64 {
 // budget so that the budget is overrun by at most about one such slice. The
 // size changes by at most 2x per slice because the cost of a slice is only
 // roughly proportional to its bytes.
-func (cm *cacheManager) adaptPruneUnit(unit int64, took, timeBudget time.Duration) {
+func (cm *cacheManager) adaptPruneUnit(unit, released int64, took, timeBudget time.Duration) {
 	target := timeBudget / 5
 	switch {
-	case took < target/2:
-		unit *= 2
 	case took > target*2:
-		unit = max(unit/2, minPruneUnitBytes)
+		// a slice cut short by time is sized from what it released
+		unit = max(min(unit, released)/2, minPruneUnitBytes)
+	case took < target/2 && released >= unit:
+		unit *= 2
 	}
 	cm.pruneUnitBytes.Store(unit)
 }

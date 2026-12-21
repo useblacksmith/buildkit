@@ -2848,20 +2848,28 @@ func TestAdaptPruneUnit(t *testing.T) {
 
 	budget := 10 * time.Second
 	// fast slices double the unit, up to the configured slice size
-	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 100*time.Millisecond, budget)
 	require.EqualValues(t, 2*minPruneUnitBytes, cm.pruneUnit())
-	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
-	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 100*time.Millisecond, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 100*time.Millisecond, budget)
 	require.EqualValues(t, 1<<30, cm.pruneUnit())
 	// slices around the target keep it
-	cm.adaptPruneUnit(cm.pruneUnit(), 2*time.Second, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 2*time.Second, budget)
 	require.EqualValues(t, 1<<30, cm.pruneUnit())
 	// slow slices halve it, down to the starting size
-	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 5*time.Second, budget)
 	require.EqualValues(t, 1<<29, cm.pruneUnit())
-	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
-	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 5*time.Second, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), cm.pruneUnit(), 5*time.Second, budget)
 	require.EqualValues(t, minPruneUnitBytes, cm.pruneUnit())
+
+	// a fast slice that did not fill the unit does not grow it
+	cm.adaptPruneUnit(cm.pruneUnit(), 1, 100*time.Millisecond, budget)
+	require.EqualValues(t, minPruneUnitBytes, cm.pruneUnit())
+	// a slow slice cut short by time shrinks the unit from what it released
+	cm.pruneUnitBytes.Store(1 << 30)
+	cm.adaptPruneUnit(cm.pruneUnit(), 1<<29, 5*time.Second, budget)
+	require.EqualValues(t, 1<<28, cm.pruneUnit())
 }
 
 func TestCalculateKeepBytes(t *testing.T) {
