@@ -33,8 +33,8 @@ func NewCacheManager(ctx context.Context, id string, storage CacheKeyStorage, re
 }
 
 // releaseBatchSize is the number of results released from the backend in a
-// single transaction. Larger batches release little faster and hold the
-// backend's write lock for longer.
+// single transaction. Larger batches hold the backend's write lock for longer.
+// They release at most about 1.5x faster on a large store, in the background.
 const releaseBatchSize = 100
 
 type batchReleaser interface {
