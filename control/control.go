@@ -263,7 +263,8 @@ func (c *Controller) Prune(req *controlapi.PruneRequest, stream controlapi.Contr
 			if c, ok := c.cache.(interface {
 				ReleaseUnreferenced(context.Context) error
 			}); ok {
-				if err := c.ReleaseUnreferenced(ctx); err != nil {
+				// not the errgroup context: it is cancelled once the prune is done
+				if err := c.ReleaseUnreferenced(stream.Context()); err != nil {
 					bklog.G(ctx).Errorf("failed to release cache metadata: %+v", err)
 				}
 			}
