@@ -357,8 +357,8 @@ func TestReleaseResults(t *testing.T) {
 	_, err = storage.Load(cacheBar.ID, res1.ID())
 	require.NoError(t, err)
 
-	cctx, cancel := context.WithCancel(ctx)
-	cancel()
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(nil)
 	require.ErrorIs(t, r.ReleaseResults(cctx, []string{res1.ID()}), context.Canceled)
 	require.ErrorIs(t, m.ReleaseUnreferenced(cctx), context.Canceled)
 }

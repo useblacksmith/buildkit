@@ -57,8 +57,8 @@ func (c *cacheManager) ReleaseUnreferenced(ctx context.Context) error {
 		return err
 	}
 	if err := c.backend.Walk(func(id string) error {
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
+		if err := context.Cause(ctx); err != nil {
+			return err
 		}
 		return c.backend.WalkResults(id, func(cr CacheResult) error {
 			if _, ok := visited[cr.ID]; ok {
@@ -85,8 +85,8 @@ func (c *cacheManager) ReleaseUnreferenced(ctx context.Context) error {
 // of walking the whole store with ReleaseUnreferenced.
 func (c *cacheManager) ReleaseResults(ctx context.Context, resultIDs []string) error {
 	for len(resultIDs) > 0 {
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
+		if err := context.Cause(ctx); err != nil {
+			return err
 		}
 		batch := resultIDs[:min(len(resultIDs), releaseBatchSize)]
 		resultIDs = resultIDs[len(batch):]
