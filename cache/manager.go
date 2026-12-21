@@ -1096,13 +1096,16 @@ func (cm *cacheManager) Prune(ctx context.Context, ch chan client.UsageInfo, opt
 				return nil
 			}
 		}
+		var deadline time.Time
 		if budgeted {
 			sliceBytes = cm.pruneUnit()
+			// many small records can stay under the byte limit for long
+			deadline = start.Add(timeBudget)
 		}
 
 		sliceStart := time.Now()
 		var ids []string
-		released, more, err := cm.pruneSlice(ctx, ch, sliceOpts, sliceBytes, &ids)
+		released, more, err := cm.pruneSlice(ctx, ch, sliceOpts, sliceBytes, deadline, &ids)
 		if err != nil {
 			return err
 		}
@@ -1137,7 +1140,7 @@ func (cm *cacheManager) Prune(ctx context.Context, ch chan client.UsageInfo, opt
 			return context.Cause(ctx)
 		default:
 		}
-		if budgeted {
+		if budgeted && released >= sliceBytes {
 			cm.adaptPruneUnit(sliceBytes, sliceDone.Sub(sliceStart), timeBudget)
 		}
 	}
@@ -1174,15 +1177,16 @@ func (cm *cacheManager) adaptPruneUnit(unit int64, took, timeBudget time.Duratio
 
 // pruneSlice runs the prune policies in order, releasing at most sliceBytes
 // in total (zero means unbounded). It reports the bytes released and whether
-// a policy was cut short by that limit and still has records to release.
-// The IDs of the removed records are appended to ids.
-func (cm *cacheManager) pruneSlice(ctx context.Context, ch chan client.UsageInfo, opts []client.PruneInfo, sliceBytes int64, ids *[]string) (total int64, more bool, err error) {
+// a policy was cut short by that limit, or by a non-zero deadline passing,
+// and still has records to release. The IDs of the removed records are
+// appended to ids.
+func (cm *cacheManager) pruneSlice(ctx context.Context, ch chan client.UsageInfo, opts []client.PruneInfo, sliceBytes int64, deadline time.Time, ids *[]string) (total int64, more bool, err error) {
 	cm.muPrune.Lock()
 	defer cm.muPrune.Unlock()
 
 	budget := sliceBytes
 	for _, opt := range opts {
-		released, cut, err := cm.prune(ctx, ch, opt, budget, ids)
+		released, cut, err := cm.prune(ctx, ch, opt, budget, deadline, ids)
 		total += released
 		if err != nil {
 			return total, false, err
@@ -1197,7 +1201,7 @@ func (cm *cacheManager) pruneSlice(ctx context.Context, ch chan client.UsageInfo
 	return total, false, nil
 }
 
-func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt client.PruneInfo, budget int64, ids *[]string) (released int64, cut bool, err error) {
+func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt client.PruneInfo, budget int64, deadline time.Time, ids *[]string) (released int64, cut bool, err error) {
 	filter, err := filters.ParseAll(opt.Filter...)
 	if err != nil {
 		return 0, false, errors.Wrapf(err, "failed to parse prune filters %v", opt.Filter)
@@ -1253,6 +1257,9 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 			return released, false, err
 		}
 		if budget > 0 && released >= budget {
+			return released, true, nil
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return released, true, nil
 		}
 		popt.totalSize -= releasedSize

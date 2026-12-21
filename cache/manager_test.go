@@ -2789,6 +2789,11 @@ func TestPruneTimeBudget(t *testing.T) {
 	require.Equal(t, 2, prune(gcCtx, ageRule, spaceRule))
 	checkDiskUsage(ctx, t, cm, 0, 0)
 
+	// records far below the slice size are cut by time, not by bytes
+	cm = pruneBudgetFixture(ctx, t, 25, 0, time.Nanosecond, nil)
+	require.Equal(t, maxPruneBatch, prune(gcCtx, ageRule))
+	checkDiskUsage(ctx, t, cm, 0, 25-maxPruneBatch)
+
 	// not a garbage collection run: no budget
 	cm = pruneBudgetFixture(ctx, t, 4, 1, time.Nanosecond, nil)
 	require.Equal(t, 4, prune(ctx, ageRule))
