@@ -65,6 +65,7 @@ type cmOpt struct {
 	tmpdir           string
 	pruneInUse       bool
 	pruneSliceBytes  int64
+	pruneTimeBudget  time.Duration
 	onGarbageCollect func(context.Context)
 }
 
@@ -168,6 +169,7 @@ func newCacheManager(ctx context.Context, t *testing.T, opt cmOpt) (co *cmOut, c
 		MountPoolRoot:   filepath.Join(tmpdir, "cachemounts"),
 		PruneInUse:      opt.pruneInUse,
 		PruneSliceBytes: opt.pruneSliceBytes,
+		PruneTimeBudget: opt.pruneTimeBudget,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -2654,9 +2656,14 @@ func TestPruneReloadedChildKeepsParentLastUsed(t *testing.T) {
 // pruneSliceFixture creates n independent 1MiB layers and returns a manager
 // whose GarbageCollect hook is intercepted by onGC.
 func pruneSliceFixture(ctx context.Context, t *testing.T, n int, sliceBytes int64, onGC func(context.Context)) Manager {
+	return pruneBudgetFixture(ctx, t, n, sliceBytes, 0, onGC)
+}
+
+func pruneBudgetFixture(ctx context.Context, t *testing.T, n int, sliceBytes int64, timeBudget time.Duration, onGC func(context.Context)) Manager {
 	co, cleanup, err := newCacheManager(ctx, t, cmOpt{
 		snapshotterName:  "native",
 		pruneSliceBytes:  sliceBytes,
+		pruneTimeBudget:  timeBudget,
 		onGarbageCollect: onGC,
 	})
 	require.NoError(t, err)
@@ -2749,6 +2756,107 @@ func TestPruneStopsAtSliceBoundaryWhenCancelled(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, buf.all, 3)
 	checkDiskUsage(ctx, t, cm, 0, 0)
+}
+
+func TestPruneTimeBudget(t *testing.T) {
+	// A garbage collection run stops releasing by age once its time budget
+	// is spent, after at least one slice, and a later run picks up the rest.
+	// Rules with a space limit and explicit prunes are not cut short.
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(context.Background(), "buildkit-test")
+	gcCtx := WithPruneTimeBudget(ctx)
+	ageRule := client.PruneInfo{All: true, KeepDuration: time.Nanosecond}
+
+	// one record per slice, and a budget that is spent by the first slice
+	cm := pruneBudgetFixture(ctx, t, 4, 1, time.Nanosecond, nil)
+
+	prune := func(ctx context.Context, opts ...client.PruneInfo) int {
+		buf := pruneResultBuffer()
+		err := cm.Prune(ctx, buf.C, opts...)
+		buf.close()
+		require.NoError(t, err)
+		return len(buf.all)
+	}
+
+	require.Equal(t, 1, prune(gcCtx, ageRule))
+	checkDiskUsage(ctx, t, cm, 0, 3)
+	require.Equal(t, 1, prune(gcCtx, ageRule))
+	checkDiskUsage(ctx, t, cm, 0, 2)
+
+	// the age rule is out of time, the space rule after it still runs fully
+	spaceRule := client.PruneInfo{All: true, KeepDuration: time.Nanosecond, MaxUsedSpace: 1}
+	require.Equal(t, 2, prune(gcCtx, ageRule, spaceRule))
+	checkDiskUsage(ctx, t, cm, 0, 0)
+
+	// not a garbage collection run: no budget
+	cm = pruneBudgetFixture(ctx, t, 4, 1, time.Nanosecond, nil)
+	require.Equal(t, 4, prune(ctx, ageRule))
+
+	// space limited rule only: no budget
+	cm = pruneBudgetFixture(ctx, t, 4, 1, time.Nanosecond, nil)
+	require.Equal(t, 4, prune(gcCtx, client.PruneInfo{All: true, KeepDuration: time.Nanosecond, MaxUsedSpace: 1}))
+}
+
+func TestPruneReleaseHook(t *testing.T) {
+	// The hook gets the records of each slice once they are garbage
+	// collected, and before the next slice is released.
+	t.Parallel()
+
+	ctx := namespaces.WithNamespace(context.Background(), "buildkit-test")
+
+	gcCalls := 0
+	cm := pruneSliceFixture(ctx, t, 4, 2<<20, func(context.Context) {
+		gcCalls++
+	})
+
+	var hooked []string
+	var gcCallsAtHook []int
+	hookCtx := WithPruneReleaseHook(ctx, func(ctx context.Context, ids []string) error {
+		hooked = append(hooked, ids...)
+		gcCallsAtHook = append(gcCallsAtHook, gcCalls)
+		du, err := cm.DiskUsage(ctx, client.DiskUsageInfo{})
+		require.NoError(t, err)
+		require.Len(t, du, 4-2*len(gcCallsAtHook))
+		return nil
+	})
+
+	buf := pruneResultBuffer()
+	err := cm.Prune(hookCtx, buf.C, client.PruneInfo{All: true})
+	buf.close()
+	require.NoError(t, err)
+
+	var pruned []string
+	for _, ui := range buf.all {
+		pruned = append(pruned, ui.ID)
+	}
+	require.Len(t, pruned, 4)
+	require.Subset(t, hooked, pruned)
+	require.Equal(t, []int{1, 2}, gcCallsAtHook)
+}
+
+func TestAdaptPruneUnit(t *testing.T) {
+	t.Parallel()
+
+	cm := &cacheManager{pruneSliceBytes: 1 << 30}
+	require.EqualValues(t, minPruneUnitBytes, cm.pruneUnit())
+
+	budget := 10 * time.Second
+	// fast slices double the unit, up to the configured slice size
+	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
+	require.EqualValues(t, 2*minPruneUnitBytes, cm.pruneUnit())
+	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), 100*time.Millisecond, budget)
+	require.EqualValues(t, 1<<30, cm.pruneUnit())
+	// slices around the target keep it
+	cm.adaptPruneUnit(cm.pruneUnit(), 2*time.Second, budget)
+	require.EqualValues(t, 1<<30, cm.pruneUnit())
+	// slow slices halve it, down to the starting size
+	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
+	require.EqualValues(t, 1<<29, cm.pruneUnit())
+	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
+	cm.adaptPruneUnit(cm.pruneUnit(), 5*time.Second, budget)
+	require.EqualValues(t, minPruneUnitBytes, cm.pruneUnit())
 }
 
 func TestCalculateKeepBytes(t *testing.T) {

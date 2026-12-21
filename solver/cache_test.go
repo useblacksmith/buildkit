@@ -1,6 +1,7 @@
 package solver
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -307,6 +308,13 @@ func TestInMemoryCacheRestoreOfflineDeletion(t *testing.T) {
 	require.NoError(t, err)
 
 	m = NewCacheManager(ctx, identity.NewID(), storage, results2)
+	// creating the manager must not walk the store; the sync is explicit
+	require.NoError(t, storage.WalkResults(cacheFoo.ID, func(CacheResult) error { return nil }))
+	_, err = storage.Load(cacheFoo.ID, res0.ID())
+	require.NoError(t, err)
+	require.NoError(t, m.ReleaseUnreferenced(ctx))
+	_, err = storage.Load(cacheFoo.ID, res0.ID())
+	require.Error(t, err)
 
 	keys, err := m.Query(nil, 0, dgst("foo"), 0)
 	require.NoError(t, err)
@@ -323,6 +331,36 @@ func TestInMemoryCacheRestoreOfflineDeletion(t *testing.T) {
 	matches, err = m.Records(ctx, keys[0])
 	require.NoError(t, err)
 	require.Equal(t, 1, len(matches))
+}
+
+func TestReleaseResults(t *testing.T) {
+	storage := NewInMemoryCacheStorage()
+	results := NewInMemoryResultStorage()
+	ctx := t.Context()
+	m := NewCacheManager(ctx, identity.NewID(), storage, results)
+
+	res0 := testResult("result0")
+	cacheFoo, err := m.Save(NewCacheKey(dgst("foo"), "", 0), res0, time.Now())
+	require.NoError(t, err)
+	res1 := testResult("result1")
+	cacheBar, err := m.Save(NewCacheKey(dgst("bar"), "", 0), res1, time.Now())
+	require.NoError(t, err)
+
+	r, ok := m.(interface {
+		ReleaseResults(context.Context, []string) error
+	})
+	require.True(t, ok)
+	require.NoError(t, r.ReleaseResults(ctx, []string{res0.ID(), "missing"}))
+
+	_, err = storage.Load(cacheFoo.ID, res0.ID())
+	require.Error(t, err)
+	_, err = storage.Load(cacheBar.ID, res1.ID())
+	require.NoError(t, err)
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, r.ReleaseResults(cctx, []string{res1.ID()}), context.Canceled)
+	require.ErrorIs(t, m.ReleaseUnreferenced(cctx), context.Canceled)
 }
 
 func TestCarryOverFromSublink(t *testing.T) {

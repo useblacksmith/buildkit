@@ -17,6 +17,7 @@ import (
 	"github.com/mitchellh/hashstructure/v2"
 	controlapi "github.com/moby/buildkit/api/services/control"
 	apitypes "github.com/moby/buildkit/api/types"
+	"github.com/moby/buildkit/cache"
 	"github.com/moby/buildkit/cache/remotecache"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/client/llb"
@@ -89,6 +90,7 @@ type Controller struct { // TODO: ControlService
 	throttledGC                  func()
 	throttledReleaseUnreferenced func()
 	gcmu                         sync.Mutex
+	releaseMu                    sync.Mutex
 	gcCtx                        context.Context
 	gcCancel                     context.CancelCauseFunc
 	tracev1.UnimplementedTraceServiceServer
@@ -134,10 +136,13 @@ func NewController(opt Opt) (*Controller, error) {
 	c.gcCtx, c.gcCancel = context.WithCancelCause(context.Background())
 	c.throttledGC = throttle.After(time.Minute, c.gc)
 	// use longer interval for releaseUnreferencedCache deleting links quickly is less important
-	c.throttledReleaseUnreferenced = throttle.After(5*time.Minute, func() { c.releaseUnreferencedCache(context.TODO()) })
+	c.throttledReleaseUnreferenced = throttle.After(5*time.Minute, c.releaseUnreferencedCacheBackground)
 
 	defer func() {
 		time.AfterFunc(time.Second, c.throttledGC)
+		// drop metadata of results a previous run removed without getting to
+		// release them, without holding up startup
+		go c.releaseUnreferencedCacheBackground()
 	}()
 
 	return c, nil
@@ -150,6 +155,8 @@ func (c *Controller) Close() error {
 	c.gcCancel(errors.New("controller closed"))
 	c.gcmu.Lock()
 	c.gcmu.Unlock() //nolint:staticcheck // wait for a running gc to exit
+	c.releaseMu.Lock()
+	c.releaseMu.Unlock() //nolint:staticcheck // wait for a running cache release to exit
 
 	var errs []error
 	if err := c.opt.HistoryDB.Close(); err != nil {
@@ -216,8 +223,25 @@ func (c *Controller) DiskUsage(ctx context.Context, r *controlapi.DiskUsageReque
 	return resp, nil
 }
 
-func (c *Controller) releaseUnreferencedCache(ctx context.Context) error {
-	return c.cache.ReleaseUnreferenced(ctx)
+// releaseUnreferencedCacheBackground walks the cache metadata and releases
+// results that no longer exist. It stops when the controller is closed.
+func (c *Controller) releaseUnreferencedCacheBackground() {
+	c.releaseMu.Lock()
+	defer c.releaseMu.Unlock()
+
+	if c.gcCtx.Err() != nil {
+		return
+	}
+	start := time.Now()
+	if err := c.cache.ReleaseUnreferenced(c.gcCtx); err != nil {
+		if c.gcCtx.Err() != nil {
+			bklog.L.Debugf("release of unreferenced cache metadata stopped after %s: %v", time.Since(start).Round(time.Millisecond), err)
+			return
+		}
+		bklog.L.Errorf("failed to release unreferenced cache metadata: %+v", err)
+		return
+	}
+	bklog.L.Debugf("released unreferenced cache metadata in %s", time.Since(start).Round(time.Millisecond))
 }
 
 func (c *Controller) Prune(req *controlapi.PruneRequest, stream controlapi.Control_PruneServer) error {
@@ -653,7 +677,10 @@ func (c *Controller) gc() {
 		return
 	}
 
-	eg, ctx := errgroup.WithContext(c.gcCtx)
+	eg, ctx := errgroup.WithContext(cache.WithPruneTimeBudget(c.gcCtx))
+	releaser, _ := c.cache.(interface {
+		ReleaseResults(context.Context, []string) error
+	})
 
 	var size int64
 	ch := make(chan client.UsageInfo)
@@ -668,6 +695,14 @@ func (c *Controller) gc() {
 	for _, w := range workers {
 		eg.Go(func() error {
 			if policy := w.GCPolicy(); len(policy) > 0 {
+				ctx := ctx
+				if releaser != nil {
+					// drop the cache metadata of each slice of pruned records
+					// right away, so it never piles up for a later walk
+					ctx = cache.WithPruneReleaseHook(ctx, func(ctx context.Context, ids []string) error {
+						return releaser.ReleaseResults(ctx, worker.ResultIDs(w.ID(), ids))
+					})
+				}
 				return w.Prune(ctx, ch, policy...)
 			}
 			return nil

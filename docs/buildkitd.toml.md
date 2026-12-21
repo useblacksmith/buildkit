@@ -95,6 +95,12 @@ provenanceEnvDir = "/etc/buildkit/provenance.d"
   # before the released snapshots and content are removed from disk; the
   # pass repeats until nothing is left to release. Defaults to 4GB.
   gcSliceSize = "4GB"
+  # gcTimeBudget bounds the time a garbage collection run spends on rules
+  # that only expire cache by age (keepDuration with no space limit). Once
+  # it is spent the run stops and later runs release the rest. Slices start
+  # at 256MB and grow up to gcSliceSize while they complete quickly. Rules
+  # with a space limit are never cut short. Defaults to 10s; "0s" disables.
+  gcTimeBudget = "10s"
   # alternate OCI worker binary name(example 'crun'), by default either 
   # buildkit-runc or runc binary is used
   binary = ""

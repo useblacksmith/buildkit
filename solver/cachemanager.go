@@ -21,17 +21,23 @@ func NewInMemoryCacheManager() CacheManager {
 
 // NewCacheManager creates a new cache manager with specific storage backend
 func NewCacheManager(ctx context.Context, id string, storage CacheKeyStorage, results CacheResultStorage) CacheManager {
-	cm := &cacheManager{
+	// Metadata of results that no longer exist is not released here: the walk
+	// is proportional to the size of the whole store and must not delay the
+	// caller. Stale entries only cause cache misses; callers that persist the
+	// store run ReleaseUnreferenced in the background.
+	return &cacheManager{
 		id:      id,
 		backend: storage,
 		results: results,
 	}
+}
 
-	if err := cm.ReleaseUnreferenced(ctx); err != nil {
-		bklog.G(ctx).Errorf("failed to release unreferenced cache metadata: %+v", err)
-	}
+// releaseBatchSize is the number of results released from the backend in a
+// single transaction.
+const releaseBatchSize = 1000
 
-	return cm
+type batchReleaser interface {
+	ReleaseBatch(resultIDs []string) error
 }
 
 type cacheManager struct {
@@ -44,18 +50,59 @@ type cacheManager struct {
 
 func (c *cacheManager) ReleaseUnreferenced(ctx context.Context) error {
 	visited := map[string]struct{}{}
-	return c.backend.Walk(func(id string) error {
+	var pending []string
+	flush := func() error {
+		err := c.ReleaseResults(ctx, pending)
+		pending = pending[:0]
+		return err
+	}
+	if err := c.backend.Walk(func(id string) error {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
 		return c.backend.WalkResults(id, func(cr CacheResult) error {
 			if _, ok := visited[cr.ID]; ok {
 				return nil
 			}
 			visited[cr.ID] = struct{}{}
 			if !c.results.Exists(ctx, cr.ID) {
-				c.backend.Release(cr.ID)
+				pending = append(pending, cr.ID)
+				if len(pending) >= releaseBatchSize {
+					return flush()
+				}
 			}
 			return nil
 		})
-	})
+	}); err != nil {
+		return err
+	}
+	return flush()
+}
+
+// ReleaseResults releases the metadata of the given results from the
+// backend, without checking whether the results still exist. It lets a
+// caller that has just removed results drop their metadata directly instead
+// of walking the whole store with ReleaseUnreferenced.
+func (c *cacheManager) ReleaseResults(ctx context.Context, resultIDs []string) error {
+	for len(resultIDs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		batch := resultIDs[:min(len(resultIDs), releaseBatchSize)]
+		resultIDs = resultIDs[len(batch):]
+		if b, ok := c.backend.(batchReleaser); ok {
+			if err := b.ReleaseBatch(batch); err != nil {
+				return err
+			}
+			continue
+		}
+		for _, id := range batch {
+			if err := c.backend.Release(id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *cacheManager) ID() string {

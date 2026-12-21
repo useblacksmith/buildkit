@@ -107,6 +107,11 @@ type GCConfig struct {
 	// to stop a prune on shutdown) stays bounded. Unset uses the built-in
 	// default.
 	GCSliceSize DiskSpace `toml:"gcSliceSize"`
+	// GCTimeBudget bounds the time a garbage collection run spends on rules
+	// that only expire cache by age (keepDuration with no space limit); what
+	// is left is released by later runs. Rules with a space limit are never
+	// cut short. Unset uses the built-in default, zero disables the bound.
+	GCTimeBudget *Duration `toml:"gcTimeBudget"`
 }
 
 type NetworkConfig struct {

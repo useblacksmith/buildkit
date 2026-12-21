@@ -18,6 +18,16 @@ type WorkerRef struct {
 	Worker       Worker
 }
 
+// ResultIDs returns the IDs under which results backed by the given cache
+// records of a worker are stored.
+func ResultIDs(workerID string, refIDs []string) []string {
+	out := make([]string, len(refIDs))
+	for i, id := range refIDs {
+		out[i] = workerID + "::" + id
+	}
+	return out
+}
+
 func (wr *WorkerRef) ID() string {
 	refID := ""
 	if wr.ImmutableRef != nil {
