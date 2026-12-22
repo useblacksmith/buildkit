@@ -361,6 +361,7 @@ func containerdWorkerInitializer(c *cli.Context, common workerInitializerOpt) ([
 	}
 	opt.GCPolicy = getGCPolicy(cfg.GCConfig, common.config.Root)
 	opt.PruneSliceBytes = getGCSliceBytes(cfg.GCConfig, common.config.Root)
+	opt.PruneTimeBudget = getGCTimeBudget(cfg.GCConfig)
 	opt.PruneInUse = true
 	opt.BuildkitVersion = getBuildkitVersion()
 	opt.RegistryHosts = resolverFunc(common.config)

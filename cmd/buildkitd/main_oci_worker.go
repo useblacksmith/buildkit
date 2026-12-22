@@ -333,6 +333,7 @@ func ociWorkerInitializer(c *cli.Context, common workerInitializerOpt) ([]worker
 	}
 	opt.GCPolicy = getGCPolicy(cfg.GCConfig, common.config.Root)
 	opt.PruneSliceBytes = getGCSliceBytes(cfg.GCConfig, common.config.Root)
+	opt.PruneTimeBudget = getGCTimeBudget(cfg.GCConfig)
 	opt.PruneInUse = cfg.PruneInUse == nil || *cfg.PruneInUse
 	opt.BuildkitVersion = getBuildkitVersion()
 	opt.RegistryHosts = hosts

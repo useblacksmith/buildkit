@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	obdlabel "github.com/containerd/accelerated-container-image/pkg/label"
@@ -49,6 +50,41 @@ const maxPruneBatch = 10 // maximum number of refs to prune while holding the ma
 // the garbage collector for physical removal.
 const DefaultPruneSliceBytes = 4 << 30
 
+// DefaultPruneTimeBudget is the default time a garbage collection run may
+// spend on rules that only expire cache by age.
+const DefaultPruneTimeBudget = 10 * time.Second
+
+// minPruneUnitBytes is the slice size a time budgeted prune starts from; it
+// grows while slices complete quickly relative to the budget.
+const minPruneUnitBytes = 256 << 20
+
+type pruneTimeBudgetKey struct{}
+type pruneReleaseHookKey struct{}
+
+// PruneReleaseHook is called with the IDs of the records a prune slice
+// removed, after they have been garbage collected.
+type PruneReleaseHook func(ctx context.Context, ids []string) error
+
+// WithPruneTimeBudget marks a Prune call as a background garbage collection
+// run, subject to the manager's prune time budget: rules that only expire
+// cache by age stop once the budget is spent and leave the rest to a later
+// run. Rules with a space limit are never cut short.
+func WithPruneTimeBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pruneTimeBudgetKey{}, true)
+}
+
+// WithPruneReleaseHook makes Prune report the records removed by each slice,
+// so that state derived from them can be cleaned up in step with the prune.
+func WithPruneReleaseHook(ctx context.Context, fn PruneReleaseHook) context.Context {
+	return context.WithValue(ctx, pruneReleaseHookKey{}, fn)
+}
+
+// isAgeOnlyRule reports whether a prune rule expires cache purely by age,
+// with no space limit that it must enforce.
+func isAgeOnlyRule(opt client.PruneInfo) bool {
+	return opt.KeepDuration > 0 && opt.ReservedSpace == 0 && opt.MaxUsedSpace == 0 && opt.MinFreeSpace == 0
+}
+
 type ManagerOpt struct {
 	Snapshotter     snapshot.Snapshotter
 	ContentStore    content.Store
@@ -70,6 +106,9 @@ type ManagerOpt struct {
 	// the prune promptly with the work done so far fully persisted. Zero
 	// disables slicing.
 	PruneSliceBytes int64
+	// PruneTimeBudget bounds the time a Prune marked WithPruneTimeBudget
+	// spends on age-only rules. Zero means unbounded.
+	PruneTimeBudget time.Duration
 }
 
 type Accessor interface {
@@ -117,6 +156,8 @@ type cacheManager struct {
 	root            string
 	pruneInUse      bool
 	pruneSliceBytes int64
+	pruneTimeBudget time.Duration
+	pruneUnitBytes  atomic.Int64 // adaptive slice size of time budgeted prunes
 
 	mountPool sharableMountPool
 
@@ -137,6 +178,7 @@ func NewManager(opt ManagerOpt) (Manager, error) {
 		root:            opt.Root,
 		pruneInUse:      opt.PruneInUse,
 		pruneSliceBytes: opt.PruneSliceBytes,
+		pruneTimeBudget: opt.PruneTimeBudget,
 		records:         make(map[string]*cacheRecord),
 	}
 
@@ -1032,16 +1074,62 @@ func (cm *cacheManager) createDiffRef(ctx context.Context, parents parentRefs, d
 }
 
 func (cm *cacheManager) Prune(ctx context.Context, ch chan client.UsageInfo, opts ...client.PruneInfo) error {
-	for {
-		more, err := cm.pruneSlice(ctx, ch, opts)
+	onReleased, _ := ctx.Value(pruneReleaseHookKey{}).(PruneReleaseHook)
+
+	var timeBudget time.Duration
+	if v, _ := ctx.Value(pruneTimeBudgetKey{}).(bool); v && slices.ContainsFunc(opts, isAgeOnlyRule) {
+		timeBudget = cm.pruneTimeBudget
+	}
+
+	start := time.Now()
+	var total int64
+	for first := true; ; first = false {
+		sliceOpts, sliceBytes := opts, cm.pruneSliceBytes
+		budgeted := timeBudget > 0
+		// the first slice always runs, so that every run makes progress
+		if budgeted && !first && time.Since(start) >= timeBudget {
+			// out of time: only the rules that enforce a space limit go on
+			budgeted = false
+			sliceOpts = slices.DeleteFunc(slices.Clone(opts), isAgeOnlyRule)
+			if len(sliceOpts) == 0 {
+				bklog.G(ctx).Infof("gc time budget of %s spent after releasing %d bytes, leaving the rest to a later run", timeBudget, total)
+				return nil
+			}
+		}
+		var deadline time.Time
+		if budgeted {
+			sliceBytes = cm.pruneUnit()
+			// many small records can stay under the byte limit for long
+			deadline = start.Add(timeBudget)
+		}
+
+		sliceStart := time.Now()
+		var ids []string
+		released, more, err := cm.pruneSlice(ctx, ch, sliceOpts, sliceBytes, deadline, &ids)
 		if err != nil {
 			return err
 		}
+		total += released
+		pruneDone := time.Now()
 
 		if cm.GarbageCollect != nil {
 			if _, err := cm.GarbageCollect(ctx); err != nil {
 				return err
 			}
+		}
+		gcDone := time.Now()
+
+		if onReleased != nil && len(ids) > 0 {
+			if err := onReleased(ctx, ids); err != nil {
+				return err
+			}
+		}
+		sliceDone := time.Now()
+
+		if len(ids) > 0 {
+			bklog.G(ctx).Debugf("gc slice released %d records, %d bytes (limit %d) in %s: prune %s, garbage collect %s, release hook %s",
+				len(ids), released, sliceBytes, sliceDone.Sub(sliceStart).Round(time.Millisecond), pruneDone.Sub(sliceStart).Round(time.Millisecond),
+				gcDone.Sub(pruneDone).Round(time.Millisecond), sliceDone.Sub(gcDone).Round(time.Millisecond))
 		}
 
 		if !more {
@@ -1052,37 +1140,69 @@ func (cm *cacheManager) Prune(ctx context.Context, ch chan client.UsageInfo, opt
 			return context.Cause(ctx)
 		default:
 		}
-		bklog.G(ctx).Debugf("prune slice of %d bytes garbage collected, continuing", cm.pruneSliceBytes)
+		if budgeted {
+			cm.adaptPruneUnit(sliceBytes, released, sliceDone.Sub(sliceStart), timeBudget)
+		}
 	}
 }
 
-// pruneSlice runs the prune policies in order, releasing at most
-// cm.pruneSliceBytes in total. It reports whether a policy was cut short by
-// that budget and still has records to release.
-func (cm *cacheManager) pruneSlice(ctx context.Context, ch chan client.UsageInfo, opts []client.PruneInfo) (more bool, err error) {
+// pruneUnit returns the slice size for the next slice of a time budgeted
+// prune.
+func (cm *cacheManager) pruneUnit() int64 {
+	unit := cm.pruneUnitBytes.Load()
+	if unit == 0 {
+		unit = minPruneUnitBytes
+	}
+	if cm.pruneSliceBytes > 0 {
+		unit = min(unit, cm.pruneSliceBytes)
+	}
+	return unit
+}
+
+// adaptPruneUnit sizes the next slice of a time budgeted prune from how long
+// a full slice of unit bytes took, aiming at slices of about a fifth of the
+// budget so that the budget is overrun by at most about one such slice. The
+// size changes by at most 2x per slice because the cost of a slice is only
+// roughly proportional to its bytes.
+func (cm *cacheManager) adaptPruneUnit(unit, released int64, took, timeBudget time.Duration) {
+	target := timeBudget / 5
+	switch {
+	case took > target*2:
+		// a slice cut short by time is sized from what it released
+		unit = max(min(unit, released)/2, minPruneUnitBytes)
+	case took < target/2 && released >= unit:
+		unit *= 2
+	}
+	cm.pruneUnitBytes.Store(unit)
+}
+
+// pruneSlice runs the prune policies in order, releasing at most sliceBytes
+// in total (zero means unbounded). It reports the bytes released and whether
+// a policy was cut short by that limit, or by a non-zero deadline passing,
+// and still has records to release. The IDs of the removed records are
+// appended to ids.
+func (cm *cacheManager) pruneSlice(ctx context.Context, ch chan client.UsageInfo, opts []client.PruneInfo, sliceBytes int64, deadline time.Time, ids *[]string) (total int64, more bool, err error) {
 	cm.muPrune.Lock()
 	defer cm.muPrune.Unlock()
 
-	budget := cm.pruneSliceBytes
+	budget := sliceBytes
 	for _, opt := range opts {
-		released, cut, err := cm.prune(ctx, ch, opt, budget)
+		released, cut, err := cm.prune(ctx, ch, opt, budget, deadline, ids)
+		total += released
 		if err != nil {
-			return false, err
+			return total, false, err
 		}
 		if cut {
-			return true, nil
+			return total, true, nil
 		}
 		if budget > 0 {
-			budget -= released // not cut, so released < budget
+			budget -= released
 		}
 	}
-	return false, nil
+	return total, false, nil
 }
 
-// prune releases records matching opt until none are left or, when budget is
-// positive, until at least budget bytes have been released. It returns the
-// number of bytes released and whether it stopped because of the budget.
-func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt client.PruneInfo, budget int64) (released int64, cut bool, err error) {
+func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt client.PruneInfo, budget int64, deadline time.Time, ids *[]string) (released int64, cut bool, err error) {
 	filter, err := filters.ParseAll(opt.Filter...)
 	if err != nil {
 		return 0, false, errors.Wrapf(err, "failed to parse prune filters %v", opt.Filter)
@@ -1127,6 +1247,7 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 		keepBytes:    calculateKeepBytes(totalSize, dstat, opt),
 		totalSize:    totalSize,
 		budget:       budget,
+		released:     ids,
 	}
 	for {
 		releasedSize, releasedCount, err := cm.pruneOnce(ctx, ch, popt)
@@ -1137,6 +1258,9 @@ func (cm *cacheManager) prune(ctx context.Context, ch chan client.UsageInfo, opt
 			return released, false, err
 		}
 		if budget > 0 && released >= budget {
+			return released, true, nil
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return released, true, nil
 		}
 		popt.totalSize -= releasedSize
@@ -1378,6 +1502,12 @@ func (cm *cacheManager) pruneOnce(ctx context.Context, ch chan client.UsageInfo,
 			if err1 := cr.equalImmutable.remove(ctx, false); err == nil {
 				err = err1
 			}
+			if opt.released != nil {
+				*opt.released = append(*opt.released, cr.equalImmutable.ID())
+			}
+		}
+		if opt.released != nil {
+			*opt.released = append(*opt.released, cr.ID())
 		}
 
 		if err1 := cr.remove(ctx, true); err1 != nil && err == nil {
@@ -1762,6 +1892,8 @@ type pruneOpt struct {
 	// budget is the number of bytes left to release in the current slice;
 	// zero means unbounded
 	budget int64
+	// released collects the IDs of the removed records, if set
+	released *[]string
 }
 
 type deleteRecord struct {

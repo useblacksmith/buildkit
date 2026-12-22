@@ -1015,6 +1015,13 @@ func getGCPolicy(cfg config.GCConfig, root string) []client.PruneInfo {
 	return out
 }
 
+func getGCTimeBudget(cfg config.GCConfig) time.Duration {
+	if cfg.GCTimeBudget == nil {
+		return cache.DefaultPruneTimeBudget
+	}
+	return max(cfg.GCTimeBudget.Duration, 0)
+}
+
 func getGCSliceBytes(cfg config.GCConfig, root string) int64 {
 	if cfg.GCSliceSize == (config.DiskSpace{}) {
 		return cache.DefaultPruneSliceBytes

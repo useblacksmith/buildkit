@@ -215,6 +215,40 @@ func (s *Store) Release(resultID string) error {
 	})
 }
 
+// ReleaseBatch releases all the given results in a single transaction.
+// Results that are not in the store are skipped.
+func (s *Store) ReleaseBatch(resultIDs []string) error {
+	if len(resultIDs) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		byResult := tx.Bucket([]byte(byResultBucket))
+		if byResult == nil {
+			return nil
+		}
+		for _, resultID := range resultIDs {
+			b := byResult.Bucket([]byte(resultID))
+			if b == nil {
+				continue
+			}
+			// collect first: releaseHelper deletes from the bucket
+			var ids []string
+			if err := b.ForEach(func(k, v []byte) error {
+				ids = append(ids, string(k))
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if err := s.releaseHelper(tx, id, resultID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) releaseHelper(tx *bolt.Tx, id, resultID string) error {
 	results := tx.Bucket([]byte(resultBucket)).Bucket([]byte(id))
 	if results == nil {

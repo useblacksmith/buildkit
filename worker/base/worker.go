@@ -88,6 +88,7 @@ type WorkerOpt struct {
 	CDIManager       *cdidevices.Manager
 	PruneInUse       bool
 	PruneSliceBytes  int64
+	PruneTimeBudget  time.Duration
 }
 
 // Worker is a local worker instance with dedicated snapshotter, cache, and so on.
@@ -123,6 +124,7 @@ func NewWorker(ctx context.Context, opt WorkerOpt) (*Worker, error) {
 		MountPoolRoot:   opt.MountPoolRoot,
 		PruneInUse:      opt.PruneInUse,
 		PruneSliceBytes: opt.PruneSliceBytes,
+		PruneTimeBudget: opt.PruneTimeBudget,
 	})
 	if err != nil {
 		return nil, err
